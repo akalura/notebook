@@ -24,14 +24,51 @@
     return loaded || getDefaultState();
   }
 
+  // ===== Multi-window safe saving =====
+  // Several windows (e.g. one per virtual desktop) share one localStorage key.
+  // Every save bumps state.revision. `loadedRevision` is the revision this window
+  // last read or wrote; if storage holds a newer one, another window saved in
+  // between, so we merge its changes in before writing instead of overwriting.
+  let loadedRevision = 0;
+
+  function readStoredRevision() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) return { revision: 0, parsed: null };
+      const parsed = JSON.parse(raw);
+      return { revision: (parsed && parsed.revision) || 0, parsed: parsed };
+    } catch (e) {
+      return { revision: 0, parsed: null };
+    }
+  }
+
   function saveState() {
+    const stored = readStoredRevision();
+    if (stored.parsed && stored.revision > loadedRevision) {
+      // Another window saved since we last synced: merge before overwriting.
+      applyExternalState(stored.parsed, true);
+    }
+    state.revision = Math.max(stored.revision, loadedRevision) + 1;
+    loadedRevision = state.revision;
     window.NoteStorage.saveState(state);
   }
 
   let saveTimeout = null;
   function debouncedSave() {
     if (saveTimeout) clearTimeout(saveTimeout);
-    saveTimeout = setTimeout(saveState, 500);
+    saveTimeout = setTimeout(() => {
+      saveTimeout = null;
+      saveState();
+    }, 500);
+  }
+
+  // Write any pending edit immediately (used when the window is closing).
+  function flushPendingSave() {
+    if (saveTimeout) {
+      clearTimeout(saveTimeout);
+      saveTimeout = null;
+      saveState();
+    }
   }
 
   function getDefaultState() {
@@ -100,6 +137,7 @@
 
   // ===== State =====
   let state = loadState();
+  loadedRevision = state.revision || 0;
 
   // Migrate old state: if no notebooks array, wrap existing data into a notebook
   if (!state.notebooks) {
@@ -130,25 +168,26 @@
   // Migrate notebooks: ensure all fields
   migrateNotebooks(state.notebooks);
 
-  // Ensure attachments array exists
-  if (!state.attachments) state.attachments = [];
+  // Fill in defaults for fields added over time. Also reused after state is
+  // synced in from another window.
+  function ensureStateDefaults() {
+    if (!state.attachments) state.attachments = [];
 
-  // Ensure image provenance metadata array exists.
-  // Each entry: { id, quality, originalWidth, originalHeight, storedWidth,
-  //               storedHeight, bytes, mimeType, createdAt }
-  if (!Array.isArray(state.images)) state.images = [];
+    // Image provenance metadata. Each entry: { id, quality, originalWidth,
+    // originalHeight, storedWidth, storedHeight, bytes, mimeType, createdAt }
+    if (!Array.isArray(state.images)) state.images = [];
 
-  // Ensure move-target tracking arrays and the notebook-level image-quality
-  // default exist on every notebook. imageQuality values:
-  //   'optimized' | 'high' | 'original'   (notebook has a concrete default)
-  state.notebooks.forEach(nb => {
-    if (!Array.isArray(nb.moveTargets)) nb.moveTargets = [];
-    if (!Array.isArray(nb.recentMoveTargets)) nb.recentMoveTargets = [];
-    // Notebook-level default; tabs/folders may override or inherit (null).
-    if (nb.imageQuality === undefined || nb.imageQuality === null) {
-      nb.imageQuality = 'optimized';
-    }
-  });
+    // Move-target tracking arrays and the notebook-level image-quality default
+    // ('optimized' | 'high' | 'original'; tabs/folders may override or inherit).
+    state.notebooks.forEach(nb => {
+      if (!Array.isArray(nb.moveTargets)) nb.moveTargets = [];
+      if (!Array.isArray(nb.recentMoveTargets)) nb.recentMoveTargets = [];
+      if (nb.imageQuality === undefined || nb.imageQuality === null) {
+        nb.imageQuality = 'optimized';
+      }
+    });
+  }
+  ensureStateDefaults();
 
   // Helper to get active notebook
   function getActiveNotebook() {
@@ -2322,12 +2361,19 @@
     debouncedSave();
   }
 
+  // Escape a JSON string value for HTML and render line breaks as real breaks.
+  // Handles both actual newline characters (what JSON.parse yields for "\n")
+  // and literal backslash sequences (\r\n, \n, \r) from double-escaped content.
+  function formatJsonStringValue(str) {
+    return escapeHtml(str).replace(/\r\n|\r|\n|\\r\\n|\\n|\\r/g, '<br>');
+  }
+
   function renderJsonTree(obj, indent) {
     indent = indent || 0;
     if (obj === null) return '<span class="json-null">null</span>';
     if (typeof obj === 'boolean') return '<span class="json-boolean">' + obj + '</span>';
     if (typeof obj === 'number') return '<span class="json-number">' + obj + '</span>';
-    if (typeof obj === 'string') return '<span class="json-string">"' + escapeHtml(obj) + '"</span>';
+    if (typeof obj === 'string') return '<span class="json-string">"' + formatJsonStringValue(obj) + '"</span>';
 
     if (Array.isArray(obj)) {
       if (obj.length === 0) return '<span class="json-bracket">[]</span>';
@@ -3476,6 +3522,174 @@
     if (window.lucide) lucide.createIcons();
   }
 
+  // ===== Cross-window sync =====
+  // Per-window view state: which notebook/folder/tab/page each window is looking
+  // at. These stay local so each desktop can show a different place.
+  const VIEW_FIELDS = ['activeTabId', 'activePageId', 'activeFolderId', 'collapsedPages', 'activePagePerTab'];
+
+  // Rebuild an array in `remoteArr` order, reusing the existing local object for
+  // each id so references held by in-flight handlers stay valid.
+  function syncById(localArr, remoteArr, assignFn) {
+    const byId = new Map((localArr || []).map(o => [o.id, o]));
+    return (remoteArr || []).map(r => {
+      const l = byId.get(r.id);
+      if (!l) return r;
+      if (l !== r) assignFn(l, r);
+      return l;
+    });
+  }
+
+  function syncPage(l, r) {
+    Object.assign(l, r);
+  }
+
+  function syncTab(l, r) {
+    const pages = syncById(l.pages, r.pages, syncPage);
+    Object.assign(l, r);
+    l.pages = pages;
+  }
+
+  function syncNotebook(l, r) {
+    const tabs = syncById(l.tabs, r.tabs, syncTab);
+    const view = {};
+    VIEW_FIELDS.forEach(f => { view[f] = l[f]; });
+    Object.assign(l, r);
+    VIEW_FIELDS.forEach(f => { l[f] = view[f]; });
+    l.tabs = tabs;
+  }
+
+  // Combine unsaved local changes with a newer stored copy. The stored copy is
+  // the base; anything that exists only locally is added, and for a page present
+  // in both, the more recently updated version wins.
+  // Limitation: an item deleted in one window while still present in the other
+  // can come back if both change within the same save window.
+  function mergeStates(local, remote) {
+    if (!Array.isArray(remote.notebooks)) return local;
+    (local.notebooks || []).forEach(ln => {
+      const rn = remote.notebooks.find(n => n.id === ln.id);
+      if (!rn) { remote.notebooks.push(ln); return; }
+      rn.tabs = rn.tabs || [];
+      (ln.tabs || []).forEach(lt => {
+        const rt = rn.tabs.find(t => t.id === lt.id);
+        if (!rt) { rn.tabs.push(lt); return; }
+        rt.pages = rt.pages || [];
+        (lt.pages || []).forEach(lp => {
+          const idx = rt.pages.findIndex(p => p.id === lp.id);
+          if (idx === -1) rt.pages.push(lp);
+          else if ((lp.updatedAt || '') > (rt.pages[idx].updatedAt || '')) rt.pages[idx] = lp;
+        });
+      });
+    });
+    ['attachments', 'images'].forEach(key => {
+      const list = remote[key] = Array.isArray(remote[key]) ? remote[key] : [];
+      (local[key] || []).forEach(item => {
+        if (!list.some(x => x.id === item.id)) list.push(item);
+      });
+    });
+    return remote;
+  }
+
+  // Repoint any view state that refers to something that no longer exists.
+  function validateViewState() {
+    state.notebooks.forEach(nb => {
+      const tabs = nb.tabs || [];
+      if (nb.activeFolderId && !tabs.some(t => t.id === nb.activeFolderId)) {
+        nb.activeFolderId = null;
+      }
+      if (nb.activeTabId) {
+        const tab = tabs.find(t => t.id === nb.activeTabId);
+        if (!tab) {
+          nb.activeTabId = null;
+          nb.activePageId = null;
+        } else if (nb.activePageId && !(tab.pages || []).some(p => p.id === nb.activePageId)) {
+          nb.activePageId = tab.pages && tab.pages.length > 0 ? tab.pages[0].id : null;
+        }
+      }
+    });
+    if (!state.notebooks.some(nb => nb.id === state.activeNotebookId) && state.notebooks.length > 0) {
+      state.activeNotebookId = state.notebooks[0].id;
+    }
+  }
+
+  // Re-render without losing the caret or scroll position in the editor.
+  function rerenderPreservingEditor() {
+    const hadFocus = document.activeElement === editorEl;
+    const start = editorEl.selectionStart;
+    const end = editorEl.selectionEnd;
+    const scroll = editorEl.scrollTop;
+    render();
+    if (hadFocus) {
+      editorEl.focus();
+      const max = editorEl.value.length;
+      editorEl.setSelectionRange(Math.min(start, max), Math.min(end, max));
+      editorEl.scrollTop = scroll;
+    }
+  }
+
+  // Bring in a state saved by another window. When `mergeLocal` is true, unsaved
+  // local changes are merged in instead of being discarded.
+  function applyExternalState(remote, mergeLocal) {
+    if (!remote || !Array.isArray(remote.notebooks)) return;
+    if (mergeLocal) remote = mergeStates(state, remote);
+
+    state.notebooks = syncById(state.notebooks, remote.notebooks, syncNotebook);
+    state.attachments = remote.attachments || [];
+    state.images = remote.images || [];
+    Object.keys(remote).forEach(key => {
+      if (['notebooks', 'attachments', 'images', 'activeNotebookId', 'revision'].indexOf(key) === -1) {
+        state[key] = remote[key];
+      }
+    });
+    loadedRevision = remote.revision || 0;
+    state.revision = loadedRevision;
+
+    migrateNotebooks(state.notebooks);
+    ensureStateDefaults();
+    validateViewState();
+    rerenderPreservingEditor();
+  }
+
+  let lastSyncToastAt = 0;
+  function showSyncToast() {
+    const now = Date.now();
+    if (now - lastSyncToastAt < 15000) return; // avoid flicker while the other window types
+    lastSyncToastAt = now;
+
+    let toast = document.getElementById('sync-toast');
+    if (!toast) {
+      toast = document.createElement('div');
+      toast.id = 'sync-toast';
+      toast.className = 'image-quality-toast';
+      document.body.appendChild(toast);
+    }
+    toast.textContent = 'Updated from another window';
+    toast.classList.remove('fade-out');
+    toast.classList.add('visible');
+    clearTimeout(toast._hideTimer);
+    toast._hideTimer = setTimeout(() => {
+      toast.classList.add('fade-out');
+      toast.classList.remove('visible');
+    }, 2000);
+  }
+
+  // Another window saved: pull its changes in. If this window has an unsaved
+  // edit pending, merge it so the edit is kept and saved right after.
+  window.addEventListener('storage', (e) => {
+    if (e.key !== STORAGE_KEY || !e.newValue) return;
+    let remote;
+    try {
+      remote = JSON.parse(e.newValue);
+    } catch (err) {
+      return;
+    }
+    applyExternalState(remote, saveTimeout !== null);
+    showSyncToast();
+  });
+
+  // Don't lose an edit made in the last half second when the window closes.
+  window.addEventListener('beforeunload', flushPendingSave);
+  window.addEventListener('pagehide', flushPendingSave);
+
   // ===== Admin Panel =====
   const adminBtn = document.getElementById('admin-btn');
   const adminPanel = document.getElementById('admin-panel');
@@ -3997,6 +4211,7 @@
         };
       }
       migrateNotebooks(state.notebooks);
+      loadedRevision = state.revision || 0; // restored state is now the baseline
       saveState();
 
       restoreStatus.className = 'admin-status success';
