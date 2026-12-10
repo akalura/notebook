@@ -1,13 +1,12 @@
 # My Node App
 
-A monorepo Node.js application with three packages:
+A monorepo Node.js application with two packages:
 
 ## Structure
 
 ```
 packages/
-├── website/   — Express server serving the website (port 3000)
-├── api/       — Express server for REST APIs (port 4000)
+├── website/   — Express server serving the website and notebook (port from config.json, default 4000)
 └── utils/     — CLI utility commands
 ```
 
@@ -22,16 +21,6 @@ npm install
 Start the website server:
 ```bash
 npm run start:website
-```
-
-Start the API server:
-```bash
-npm run start:api
-```
-
-Start both servers together:
-```bash
-npm run dev
 ```
 
 Run a utility command:
